@@ -1,0 +1,843 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Company Name Matcher: Hybrid SOTA-style Matching using Transformer Embeddings + Fuzzy/Phonetic Features.
+
+Key features:
+- Multilingual Transformer embeddings (default: BAAI/bge-m3).
+- Robust normalization and corporate suffix scrubbing.
+- Acronym generation and matching.
+- Fuzzy and phonetic similarity (RapidFuzz, Double Metaphone).
+- Learnable fusion via Logistic Regression (optional training).
+- ANN retrieval via FAISS (optional) or scikit-learn fallback.
+- CLI for indexing, querying, and training.
+
+Usage examples:
+1) Build index from a CSV column:
+   python company_matcher.py index --input companies.csv --name-col company --index-out my_index --model BAAI/bge-m3
+
+2) Query top matches:
+   python company_matcher.py query --index my_index --query "International Business Machines" --top-k 10
+
+3) Train weights on labeled pairs (CSV with columns: name_a,name_b,label in {0,1}):
+   python company_matcher.py train --pairs pairs.csv --model-out fusion_weights.joblib --model BAAI/bge-m3
+   # Then use: python company_matcher.py query ... --weights fusion_weights.joblib
+
+Author: GPT-5 (OpenAI)
+License: MIT
+"""
+
+import os
+import re
+import sys
+import json
+import math
+import unicodedata
+import argparse
+import warnings
+from dataclasses import dataclass
+from typing import List, Tuple, Dict, Optional, Iterable, Any
+
+import numpy as np
+import pandas as pd
+
+from tqdm import tqdm
+from unidecode import unidecode
+from metaphone import doublemetaphone
+from rapidfuzz import fuzz, distance
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import Pipeline
+from sklearn.neighbors import NearestNeighbors
+import joblib
+
+try:
+    import faiss  # type: ignore
+    FAISS_AVAILABLE = True
+except Exception:
+    FAISS_AVAILABLE = False
+    warnings.warn("FAISS is not available. Falling back to scikit-learn NearestNeighbors (slower).")
+
+from sentence_transformers import SentenceTransformer
+
+
+# ------------------------- Utils & Preprocessing -------------------------
+
+_CORP_SUFFIXES = {
+    # English
+    "inc", "incorporated", "corp", "corporation", "co", "company", "co.", "ltd", "limited", "llc", "llp",
+    "plc", "pc", "lp", "pllc", "gmbh", "ag", "s.a.", "s.a", "sa", "srl", "s.r.l.", "spa", "s.p.a.", "sas",
+    "pte", "pte.", "bv", "nv", "oy", "ab", "as", "aps", "a/s", "k/s",
+    # Asia variants
+    "kk", "gk", "co.,ltd", "co., ltd", "pvt", "pvt.", "pvtltd", "private", "private limited", "sdn", "bhb", "berhad", "bhd",
+    # Spanish/Portuguese/French/Italian
+    "sl", "s.l.", "s.l", "slu", "s.l.u.", "s.a.u.", "ltda", "lda", "eirl", "e.u.r.l.", "sas", "sasu", "sarl", "s.r.l.",
+    # Middle East / others
+    "pjsc", "ojsc", "psc", "llp", "l.p."
+}
+# We'll strip tokens if they exactly match or are "patterned" variants, and also multi-token phrases like "private limited".
+_SUFFIX_PATTERNS = [
+    re.compile(r"^co[,]?\.?$"),
+    re.compile(r"^co\.,?ltd\.?$"),
+    re.compile(r"^co\.,?\s*ltd\.?$"),
+    re.compile(r"^pvt\.?\s*ltd\.?$"),
+    re.compile(r"^private\s+limited$"),
+]
+
+_STOPWORDS = {
+    "the", "and", "of", "for", "in", "at", "by", "to", "a", "an", "on", "s", "dba", "aka", "a/k/a", "d/b/a",
+    "group", "holding", "holdings", "international", "global"
+}
+
+_DBA_TOKENS = {"dba", "d/b/a", "aka", "a/k/a"}
+
+# Precompiled regex
+_RE_AND = re.compile(r"[&+]")
+_RE_NON_ALNUM = re.compile(r"[^0-9a-z]+")
+_RE_SPACE = re.compile(r"\s+")
+_RE_TRIM = re.compile(r"^\s+|\s+$")
+
+def _normalize_unicode(text: str) -> str:
+    if not isinstance(text, str):
+        text = str(text)
+    text = unicodedata.normalize("NFKC", text)
+    return text
+
+def _canonicalize(name: str) -> Dict[str, Any]:
+    """
+    Returns a dict containing several normalized views and tokens of the name.
+    """
+    orig = name if isinstance(name, str) else str(name)
+    x = _normalize_unicode(orig).lower()
+    # Remove parens and content like (tm), (uk), etc. conservatively keep words:
+    x = x.replace("/", " ").replace("\\", " ")
+    # Normalize ampersands and plus as 'and'
+    x = _RE_AND.sub(" and ", x)
+    # Strip known DBA/AKA indicators and split on them
+    for marker in _DBA_TOKENS:
+        x = x.replace(marker, " ")
+    # Remove punctuation (keep alnums and space)
+    x_ascii = unidecode(x)
+    x_ascii = _RE_NON_ALNUM.sub(" ", x_ascii)
+    x_ascii = _RE_SPACE.sub(" ", x_ascii).strip()
+
+    # Tokenize
+    toks = x_ascii.split()
+    # Remove corporate suffixes and stopwords (but retain content tokens)
+    toks_clean = []
+    for t in toks:
+        t_clean = t.strip(".,")
+        t_norm = t_clean
+        if t_norm in _CORP_SUFFIXES:
+            continue
+        skip = False
+        for pat in _SUFFIX_PATTERNS:
+            if pat.match(t_norm):
+                skip = True
+                break
+        if skip:
+            continue
+        if t_norm in _STOPWORDS:
+            # Keep some stopwords if they are meaningful alone? For company names,
+            # often safe to drop general function words.
+            continue
+        # drop single-letter tokens except roman numerals or letters inside acronyms
+        if len(t_norm) == 1 and t_norm not in {"i", "v", "x"}:
+            continue
+        toks_clean.append(t_norm)
+
+    # Rebuild canonical ascii string
+    canon_ascii = " ".join(toks_clean)
+    # Keep a unicode-preserved normalized view (without ascii fold) for embeddings
+    x_no_punct = _RE_NON_ALNUM.sub(" ", _normalize_unicode(orig).lower())
+    x_no_punct = _RE_AND.sub(" and ", x_no_punct)
+    x_no_punct = _RE_SPACE.sub(" ", x_no_punct).strip()
+
+    # Acronym (take initial letters of alpha tokens length>=2)
+    acro_tokens = [t for t in toks_clean if t.isalpha()]
+    acronym = "".join([t[0] for t in acro_tokens if len(t) >= 2])[:12].upper()
+
+    return {
+        "original": orig,
+        "norm_text": x_no_punct,      # unicode-preserved normalized text (for embeddings)
+        "ascii_text": x_ascii,        # ascii normalized full
+        "canon_ascii": canon_ascii,   # ascii normalized, suffix/stop stripped
+        "tokens": toks_clean,
+        "acronym": acronym
+    }
+
+def _token_jaccard(a: List[str], b: List[str]) -> float:
+    if not a and not b:
+        return 1.0
+    sa, sb = set(a), set(b)
+    inter = len(sa & sb)
+    union = len(sa | sb)
+    return inter / union if union else 0.0
+
+def _metaphone_codes(tokens: List[str]) -> List[str]:
+    codes = []
+    for t in tokens:
+        dm = doublemetaphone(t)
+        # pick the primary code if non-empty, else fallback to secondary
+        c = dm[0] if dm and dm[0] else (dm[1] if dm and dm[1] else "")
+        if c:
+            codes.append(c)
+    return codes
+
+def _phonetic_jaccard(a_tokens: List[str], b_tokens: List[str]) -> float:
+    a_codes = set(_metaphone_codes(a_tokens))
+    b_codes = set(_metaphone_codes(b_tokens))
+    if not a_codes and not b_codes:
+        return 0.0
+    inter = len(a_codes & b_codes)
+    union = len(a_codes | b_codes)
+    return inter / union if union else 0.0
+
+def _safe_ratio(func, a: str, b: str) -> float:
+    try:
+        v = func(a, b)
+        # rapidfuzz returns values in [0,100]
+        return float(v) / 100.0
+    except Exception:
+        return 0.0
+
+def _jaro_winkler(a: str, b: str) -> float:
+    try:
+        return distance.JaroWinkler.similarity(a, b)
+    except Exception:
+        return 0.0
+
+def _sigmoid(z: float) -> float:
+    # numeric stable
+    if z >= 0:
+        ez = math.exp(-z)
+        return 1.0 / (1.0 + ez)
+    else:
+        ez = math.exp(z)
+        return ez / (1.0 + ez)
+
+
+# ------------------------- Matcher Core -------------------------
+
+@dataclass
+class MatchResult:
+    candidate: str
+    score: float
+    features: Dict[str, float]
+    candidate_id: int
+
+
+class CompanyNameMatcher:
+    """
+    Hybrid matcher for company names.
+
+    Components:
+    - Transformer embeddings (SentenceTransformers; default BAAI/bge-m3).
+    - Lexical features (Jaro-Winkler, token-sort, partial).
+    - Token-level Jaccard.
+    - Double-Metaphone phonetic Jaccard.
+    - Acronym matching.
+    - Learnable fusion via Logistic Regression (optional training).
+
+    Indexing:
+    - Builds a vector index (FAISS if available, else NearestNeighbors) using
+      canonical text + alias variants.
+    - Stores per-company "main" embedding and mean alias embedding for re-ranking.
+
+    Notes:
+    - For best performance, train fusion weights with your labeled pairs.
+    """
+
+    def __init__(
+        self,
+        model_name: str = "BAAI/bge-m3",
+        device: Optional[str] = None,
+        normalize_embeddings: bool = True,
+        random_state: int = 42
+    ):
+        self.model_name = model_name
+        self.model = SentenceTransformer(model_name, device=device)
+        self.normalize_embeddings = normalize_embeddings
+        self.random_state = random_state
+
+        # Fusion weights (heuristic defaults). These can be overridden via .fit().
+        # The final score = sigmoid(bias + w·features)
+        self.bias = -0.5
+        self.weights = {
+            "embed_main": 2.2,
+            "embed_mean": 0.8,
+            "jaro": 0.7,
+            "tok_sort": 0.5,
+            "partial": 0.3,
+            "jaccard": 0.4,
+            "phonetic": 0.4,
+            "acronym": 0.4
+        }
+
+        # Index data
+        self.index_built = False
+        self.names: List[str] = []
+        self.canonical: List[Dict[str, Any]] = []
+        self.id_main_emb: Optional[np.ndarray] = None    # shape (N, D)
+        self.id_mean_emb: Optional[np.ndarray] = None    # shape (N, D)
+
+        # Alias entries for retrieval
+        self.alias_texts: List[str] = []
+        self.alias_ids: List[int] = []
+        self.alias_embs: Optional[np.ndarray] = None     # shape (M, D)
+
+        # ANN index
+        self.faiss_index = None
+        self.nn_model = None  # fallback
+        self.embed_dim = None
+
+    # ------------------------- Embeddings -------------------------
+
+    def _encode(self, texts: List[str]) -> np.ndarray:
+        embs = self.model.encode(
+            texts,
+            normalize_embeddings=self.normalize_embeddings,
+            show_progress_bar=False,
+            batch_size=128
+        )
+        if isinstance(embs, list):
+            embs = np.array(embs)
+        return embs.astype("float32")
+
+    def _build_alias_variants(self, canon: Dict[str, Any]) -> List[str]:
+        """
+        Build alias/variant strings to improve recall in retrieval.
+        """
+        variants = set()
+        # Canonical ascii (suffix stripped), original normalized (unicode)
+        v1 = canon["canon_ascii"]
+        v2 = canon["norm_text"]
+        if v1:
+            variants.add(v1)
+        if v2 and v2 != v1:
+            variants.add(v2)
+        # Add ascii full text too
+        if canon["ascii_text"] and canon["ascii_text"] not in variants:
+            variants.add(canon["ascii_text"])
+
+        # Add acronym if plausible
+        acro = canon.get("acronym", "")
+        if acro and len(acro) >= 2:
+            variants.add(acro)
+            # Also spaced acronym (I B M)
+            variants.add(" ".join(list(acro)))
+
+        # Token-sort canonical (sorted tokens)
+        toks = canon["tokens"]
+        if toks:
+            variants.add(" ".join(sorted(toks)))
+
+        # Deduplicate and keep non-empty
+        return [v for v in variants if isinstance(v, str) and v.strip()]
+
+    # ------------------------- Indexing -------------------------
+
+    def build_index(self, company_names: Iterable[str], show_progress: bool = True):
+        """
+        Build alias-aware vector index over the provided list of company names.
+        """
+        self.names = [str(n) for n in company_names]
+        self.canonical = [_canonicalize(n) for n in self.names]
+
+        # Prepare per-id main text for embeddings and alias variants
+        main_texts = []
+        alias_texts = []
+        alias_ids = []
+
+        for i, canon in enumerate(self.canonical):
+            # For "main" embedding, join unicode-normalized text with ascii canonical for robustness
+            main_text = canon["norm_text"]
+            if canon["canon_ascii"] and canon["canon_ascii"] not in main_text:
+                main_text = f"{main_text} || {canon['canon_ascii']}"
+            main_texts.append(main_text)
+
+            variants = self._build_alias_variants(canon)
+            # Include main_text also as a variant to ensure index coverage
+            # but we’ll add separately to avoid duplicates.
+            for v in variants:
+                alias_texts.append(v)
+                alias_ids.append(i)
+
+        # Embeddings
+        if show_progress:
+            print("Encoding main texts...")
+        main_embs = self._encode(main_texts)
+        self.id_main_emb = main_embs
+
+        if show_progress:
+            print("Encoding alias variants...")
+        alias_embs = self._encode(alias_texts)
+        self.alias_texts = alias_texts
+        self.alias_ids = alias_ids
+        self.alias_embs = alias_embs
+
+        # Compute per-id mean alias embedding (includes main embedding)
+        D = main_embs.shape[1]
+        self.embed_dim = D
+        id2vecs: Dict[int, List[np.ndarray]] = {i: [] for i in range(len(self.names))}
+        for i in range(len(self.names)):
+            id2vecs[i].append(main_embs[i])
+        for vec, idx in zip(alias_embs, alias_ids):
+            id2vecs[idx].append(vec)
+        mean_embs = np.zeros((len(self.names), D), dtype="float32")
+        for i in range(len(self.names)):
+            arr = np.stack(id2vecs[i], axis=0)
+            mean = arr.mean(axis=0)
+            if self.normalize_embeddings:
+                # Re-normalize to unit length
+                norm = np.linalg.norm(mean) + 1e-12
+                mean = mean / norm
+            mean_embs[i] = mean
+        self.id_mean_emb = mean_embs
+
+        # Build ANN index on alias vectors for retrieval
+        if FAISS_AVAILABLE:
+            index = faiss.IndexFlatIP(D)  # cosine via dot product (embeddings are unit-normalized)
+            index.add(alias_embs)
+            self.faiss_index = index
+            self.nn_model = None
+        else:
+            # Fallback: NearestNeighbors with cosine metric
+            self.nn_model = NearestNeighbors(n_neighbors=50, metric="cosine")
+            self.nn_model.fit(alias_embs)
+            self.faiss_index = None
+
+        self.index_built = True
+
+    def save_index(self, path: str):
+        """
+        Save index and metadata to a directory.
+        """
+        os.makedirs(path, exist_ok=True)
+        meta = {
+            "model_name": self.model_name,
+            "normalize_embeddings": self.normalize_embeddings,
+            "names_count": len(self.names),
+            "embed_dim": self.embed_dim
+        }
+        with open(os.path.join(path, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        # Names and canonical
+        with open(os.path.join(path, "names.jsonl"), "w", encoding="utf-8") as f:
+            for n in self.names:
+                f.write(json.dumps(n, ensure_ascii=False) + "\n")
+        with open(os.path.join(path, "canonical.jsonl"), "w", encoding="utf-8") as f:
+            for c in self.canonical:
+                f.write(json.dumps(c, ensure_ascii=False) + "\n")
+        # Embeddings
+        if self.id_main_emb is not None:
+            np.save(os.path.join(path, "id_main_emb.npy"), self.id_main_emb)
+        if self.id_mean_emb is not None:
+            np.save(os.path.join(path, "id_mean_emb.npy"), self.id_mean_emb)
+        if self.alias_embs is not None:
+            np.save(os.path.join(path, "alias_embs.npy"), self.alias_embs)
+        # Alias texts and ids
+        with open(os.path.join(path, "alias_texts.jsonl"), "w", encoding="utf-8") as f:
+            for t in self.alias_texts:
+                f.write(json.dumps(t, ensure_ascii=False) + "\n")
+        np.save(os.path.join(path, "alias_ids.npy"), np.array(self.alias_ids, dtype=np.int32))
+        # ANN index
+        if self.faiss_index is not None and FAISS_AVAILABLE:
+            faiss.write_index(self.faiss_index, os.path.join(path, "faiss.index"))
+        elif self.nn_model is not None:
+            joblib.dump(self.nn_model, os.path.join(path, "nn_model.joblib"))
+
+        # Fusion weights
+        joblib.dump({"bias": self.bias, "weights": self.weights}, os.path.join(path, "fusion_weights.joblib"))
+
+    def load_index(self, path: str, device: Optional[str] = None):
+        """
+        Load index and metadata from a directory.
+        """
+        with open(os.path.join(path, "meta.json"), "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        self.model_name = meta["model_name"]
+        if device is not None:
+            self.model = SentenceTransformer(self.model_name, device=device)
+        else:
+            self.model = SentenceTransformer(self.model_name)
+        self.normalize_embeddings = bool(meta.get("normalize_embeddings", True))
+        self.embed_dim = int(meta.get("embed_dim", 768))
+
+        # Names and canonical
+        self.names = []
+        with open(os.path.join(path, "names.jsonl"), "r", encoding="utf-8") as f:
+            for line in f:
+                self.names.append(json.loads(line))
+        self.canonical = []
+        with open(os.path.join(path, "canonical.jsonl"), "r", encoding="utf-8") as f:
+            for line in f:
+                self.canonical.append(json.loads(line))
+
+        # Embeddings
+        self.id_main_emb = np.load(os.path.join(path, "id_main_emb.npy"))
+        self.id_mean_emb = np.load(os.path.join(path, "id_mean_emb.npy"))
+        self.alias_embs = np.load(os.path.join(path, "alias_embs.npy"))
+        # Alias texts and ids
+        self.alias_texts = []
+        with open(os.path.join(path, "alias_texts.jsonl"), "r", encoding="utf-8") as f:
+            for line in f:
+                self.alias_texts.append(json.loads(line))
+        self.alias_ids = np.load(os.path.join(path, "alias_ids.npy")).tolist()
+
+        # ANN
+        faiss_path = os.path.join(path, "faiss.index")
+        nn_path = os.path.join(path, "nn_model.joblib")
+        if os.path.exists(faiss_path) and FAISS_AVAILABLE:
+            self.faiss_index = faiss.read_index(faiss_path)
+            self.nn_model = None
+        elif os.path.exists(nn_path):
+            self.nn_model = joblib.load(nn_path)
+            self.faiss_index = None
+        else:
+            self.faiss_index = None
+            self.nn_model = None
+            warnings.warn("No ANN index found. You can still use re-ranking but retrieval will be slow.")
+
+        # Fusion weights
+        fw_path = os.path.join(path, "fusion_weights.joblib")
+        if os.path.exists(fw_path):
+            fw = joblib.load(fw_path)
+            self.bias = float(fw.get("bias", self.bias))
+            self.weights.update(fw.get("weights", {}))
+
+        self.index_built = True
+
+    # ------------------------- Scoring -------------------------
+
+    def _features_for_pair(
+        self,
+        q_canon: Dict[str, Any],
+        c_canon: Dict[str, Any],
+        q_main_emb: Optional[np.ndarray],
+        c_main_emb: Optional[np.ndarray],
+        c_mean_emb: Optional[np.ndarray]
+    ) -> Dict[str, float]:
+        # Embedding similarities
+        f_embed_main = 0.0
+        f_embed_mean = 0.0
+        if q_main_emb is not None and c_main_emb is not None:
+            f_embed_main = float(np.dot(q_main_emb, c_main_emb))
+            if not np.isfinite(f_embed_main):
+                f_embed_main = 0.0
+        if q_main_emb is not None and c_mean_emb is not None:
+            f_embed_mean = float(np.dot(q_main_emb, c_mean_emb))
+            if not np.isfinite(f_embed_mean):
+                f_embed_mean = 0.0
+
+        # Text fields
+        qa = q_canon["canon_ascii"]
+        qb = c_canon["canon_ascii"]
+        qfull_a = q_canon["ascii_text"]
+        qfull_b = c_canon["ascii_text"]
+
+        # Fuzzy & lexical
+        f_jaro = _jaro_winkler(qa, qb)
+        f_tok_sort = _safe_ratio(fuzz.token_sort_ratio, qa, qb)
+        f_partial = _safe_ratio(fuzz.partial_ratio, qfull_a, qfull_b)
+
+        # Token Jaccard
+        f_jaccard = _token_jaccard(q_canon["tokens"], c_canon["tokens"])
+
+        # Phonetic Jaccard
+        f_phonetic = _phonetic_jaccard(q_canon["tokens"], c_canon["tokens"])
+
+        # Acronym match
+        q_acro = q_canon.get("acronym", "")
+        c_acro = c_canon.get("acronym", "")
+        f_acronym = 0.0
+        if q_acro and c_acro and q_acro == c_acro:
+            f_acronym = 1.0
+        elif q_acro and q_acro in c_canon["ascii_text"].upper():
+            f_acronym = 0.7
+        elif c_acro and c_acro in q_canon["ascii_text"].upper():
+            f_acronym = 0.7
+
+        return {
+            "embed_main": max(0.0, min(1.0, f_embed_main)),
+            "embed_mean": max(0.0, min(1.0, f_embed_mean)),
+            "jaro": max(0.0, min(1.0, f_jaro)),
+            "tok_sort": max(0.0, min(1.0, f_tok_sort)),
+            "partial": max(0.0, min(1.0, f_partial)),
+            "jaccard": max(0.0, min(1.0, f_jaccard)),
+            "phonetic": max(0.0, min(1.0, f_phonetic)),
+            "acronym": max(0.0, min(1.0, f_acronym)),
+        }
+
+    def _fuse(self, feats: Dict[str, float]) -> float:
+        z = self.bias
+        for k, w in self.weights.items():
+            z += w * float(feats.get(k, 0.0))
+        return _sigmoid(z)
+
+    def score_pair(self, name_a: str, name_b: str) -> MatchResult:
+        """
+        Score a single pair of names, independent of any pre-built index.
+        """
+        q_canon = _canonicalize(name_a)
+        c_canon = _canonicalize(name_b)
+        # Prepare embeddings
+        q_text = q_canon["norm_text"]
+        if q_canon["canon_ascii"] and q_canon["canon_ascii"] not in q_text:
+            q_text = f"{q_text} || {q_canon['canon_ascii']}"
+        c_text = c_canon["norm_text"]
+        if c_canon["canon_ascii"] and c_canon["canon_ascii"] not in c_text:
+            c_text = f"{c_text} || {c_canon['canon_ascii']}"
+
+        q_emb = self._encode([q_text])[0]
+        c_emb = self._encode([c_text])[0]
+        # mean emb fallback to main
+        feats = self._features_for_pair(q_canon, c_canon, q_emb, c_emb, c_emb)
+        score = self._fuse(feats)
+        return MatchResult(candidate=name_b, score=score, features=feats, candidate_id=-1)
+
+    # ------------------------- Retrieval + Re-ranking -------------------------
+
+    def _retrieve_candidates(self, query: str, top_k: int = 50) -> Tuple[List[int], List[float]]:
+        """
+        Retrieve candidate IDs via alias index. Returns unique candidate ids and retrieval scores.
+        """
+        if not self.index_built or self.alias_embs is None:
+            raise RuntimeError("Index not built. Call build_index() or load_index().")
+
+        q_canon = _canonicalize(query)
+        q_variants = self._build_alias_variants(q_canon)
+        if not q_variants:
+            q_variants = [q_canon["norm_text"] or q_canon["ascii_text"] or query]
+        q_embs = self._encode(q_variants)
+
+        # Aggregate retrieval: query each variant, then pool results
+        id2score: Dict[int, float] = {}
+
+        if self.faiss_index is not None and FAISS_AVAILABLE:
+            # cosine via inner product (unit normalized)
+            for qe in q_embs:
+                D, I = self.faiss_index.search(qe.reshape(1, -1), k=min(top_k * 5, len(self.alias_texts)))
+                sims = D[0]
+                idxs = I[0]
+                for sim, idx in zip(sims, idxs):
+                    if idx < 0:
+                        continue
+                    cid = self.alias_ids[idx]
+                    # keep max similarity per candidate
+                    id2score[cid] = max(id2score.get(cid, -1.0), float(sim))
+        else:
+            # NearestNeighbors returns distances; cosine distance d=1-cosine
+            if self.nn_model is None:
+                # brute-force
+                alias = self.alias_embs
+                for qe in q_embs:
+                    sims = (alias @ qe)
+                    top = np.argsort(-sims)[: min(top_k * 5, alias.shape[0])]
+                    for idx in top:
+                        cid = self.alias_ids[int(idx)]
+                        id2score[cid] = max(id2score.get(cid, -1.0), float(sims[idx]))
+            else:
+                for qe in q_embs:
+                    nns = min(top_k * 5, self.alias_embs.shape[0])
+                    dists, idxs = self.nn_model.kneighbors(qe.reshape(1, -1), n_neighbors=nns, return_distance=True)
+                    sims = 1.0 - dists[0]  # cosine similarity
+                    for sim, idx in zip(sims, idxs[0]):
+                        cid = self.alias_ids[int(idx)]
+                        id2score[cid] = max(id2score.get(cid, -1.0), float(sim))
+
+        # Return top_k candidates by retrieval score
+        items = sorted(id2score.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
+        ids = [cid for cid, _ in items]
+        sims = [score for _, score in items]
+        return ids, sims
+
+    def match(self, query: str, top_k: int = 10) -> List[MatchResult]:
+        """
+        Retrieve and re-rank candidates for the given query.
+        Returns a list of MatchResult sorted by fused score.
+        """
+        if not self.index_built:
+            raise RuntimeError("Index not built. Call build_index() or load_index().")
+
+        # Retrieve candidate ids
+        cand_ids, _ = self._retrieve_candidates(query, top_k=max(top_k * 5, 50))
+
+        # Prepare embeddings
+        q_canon = _canonicalize(query)
+        q_text = q_canon["norm_text"]
+        if q_canon["canon_ascii"] and q_canon["canon_ascii"] not in q_text:
+            q_text = f"{q_text} || {q_canon['canon_ascii']}"
+        q_emb = self._encode([q_text])[0]
+
+        results: List[MatchResult] = []
+        for cid in cand_ids:
+            c_canon = self.canonical[cid]
+            feats = self._features_for_pair(
+                q_canon=q_canon,
+                c_canon=c_canon,
+                q_main_emb=q_emb,
+                c_main_emb=self.id_main_emb[cid] if self.id_main_emb is not None else None,
+                c_mean_emb=self.id_mean_emb[cid] if self.id_mean_emb is not None else None
+            )
+            score = self._fuse(feats)
+            results.append(MatchResult(candidate=self.names[cid], score=score, features=feats, candidate_id=cid))
+
+        results.sort(key=lambda r: r.score, reverse=True)
+        return results[:top_k]
+
+    # ------------------------- Training Fusion Weights -------------------------
+
+    def fit(self, pairs: pd.DataFrame, name_a_col: str = "name_a", name_b_col: str = "name_b", label_col: str = "label") -> Any:
+        """
+        Fit fusion weights using labeled pairs.
+        pairs: DataFrame with columns [name_a_col, name_b_col, label_col], label in {0,1}.
+        Returns the trained sklearn Pipeline.
+        """
+        rows = []
+        y = []
+        for _, row in pairs.iterrows():
+            a = str(row[name_a_col])
+            b = str(row[name_b_col])
+            lab = int(row[label_col])
+
+            mr = self.score_pair(a, b)
+            feats = mr.features
+            rows.append([feats[k] for k in [
+                "embed_main", "embed_mean", "jaro", "tok_sort", "partial", "jaccard", "phonetic", "acronym"
+            ]])
+            y.append(lab)
+
+        X = np.array(rows, dtype="float32")
+        y = np.array(y, dtype="int32")
+
+        # Simple pipeline: Standardize (though features are 0-1) + Logistic
+        pipe = Pipeline([
+            ("scaler", StandardScaler(with_mean=True, with_std=True)),
+            ("clf", LogisticRegression(max_iter=1000, class_weight="balanced", random_state=self.random_state))
+        ])
+
+        X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.2, random_state=self.random_state, stratify=y)
+        pipe.fit(X_train, y_train)
+        val_score = pipe.score(X_val, y_val)
+        print(f"Validation accuracy: {val_score:.4f}")
+
+        # Extract weights from logistic to store internally (optional):
+        clf: LogisticRegression = pipe.named_steps["clf"]
+        scaler: StandardScaler = pipe.named_steps["scaler"]
+        # Convert standardized weights back to original feature space to update self.weights/bias
+        coef = clf.coef_[0]
+        intercept = clf.intercept_[0]
+        scale = scaler.scale_
+        mean = scaler.mean_
+        # z = intercept + sum_i coef_i * (x_i - mean_i)/scale_i
+        #   = (intercept - sum_i coef_i*mean_i/scale_i) + sum_i (coef_i/scale_i) * x_i
+        bias = intercept - float((coef * (mean / (scale + 1e-12))).sum())
+        ws = coef / (scale + 1e-12)
+
+        feat_order = ["embed_main", "embed_mean", "jaro", "tok_sort", "partial", "jaccard", "phonetic", "acronym"]
+        self.bias = float(bias)
+        for k, w in zip(feat_order, ws):
+            self.weights[k] = float(w)
+
+        return pipe
+
+    # ------------------------- Convenience -------------------------
+
+    def save_fusion_weights(self, path: str):
+        joblib.dump({"bias": self.bias, "weights": self.weights}, path)
+
+    def load_fusion_weights(self, path: str):
+        fw = joblib.load(path)
+        self.bias = float(fw.get("bias", self.bias))
+        self.weights.update(fw.get("weights", {}))
+
+
+# ------------------------- CLI -------------------------
+
+def _cmd_index(args):
+    df = pd.read_csv(args.input)
+    if args.name_col not in df.columns:
+        raise ValueError(f"Column '{args.name_col}' not found in {args.input}")
+    names = df[args.name_col].astype(str).tolist()
+
+    matcher = CompanyNameMatcher(model_name=args.model)
+    matcher.build_index(names)
+    matcher.save_index(args.index_out)
+    print(f"Index saved to: {args.index_out}")
+
+def _cmd_query(args):
+    matcher = CompanyNameMatcher(model_name=args.model)
+    matcher.load_index(args.index)
+    if args.weights and os.path.exists(args.weights):
+        matcher.load_fusion_weights(args.weights)
+        print(f"Loaded fusion weights from: {args.weights}")
+
+    results = matcher.match(args.query, top_k=args.top_k)
+    for i, r in enumerate(results, 1):
+        print(f"{i:02d}. {r.candidate} | score={r.score:.4f}")
+        if args.verbose:
+            print(f"    features: {json.dumps(r.features, indent=2)}")
+
+def _cmd_train(args):
+    pairs = pd.read_csv(args.pairs)
+    matcher = CompanyNameMatcher(model_name=args.model)
+    # The embedding model is used inside score_pair; no index needed.
+    pipe = matcher.fit(pairs, name_a_col=args.name_a_col, name_b_col=args.name_b_col, label_col=args.label_col)
+    matcher.save_fusion_weights(args.model_out)
+    print(f"Fusion weights saved to: {args.model_out}")
+
+def _cmd_pair(args):
+    matcher = CompanyNameMatcher(model_name=args.model)
+    if args.weights and os.path.exists(args.weights):
+        matcher.load_fusion_weights(args.weights)
+    mr = matcher.score_pair(args.name_a, args.name_b)
+    print(f"Score: {mr.score:.4f}")
+    print(json.dumps(mr.features, indent=2))
+
+def main():
+    parser = argparse.ArgumentParser(description="Company Name Matcher (Hybrid SOTA-style)")
+    sub = parser.add_subparsers()
+
+    p_index = sub.add_parser("index", help="Build an index from a CSV")
+    p_index.add_argument("--input", required=True, help="Path to CSV with company names")
+    p_index.add_argument("--name-col", default="company", help="Column name for company names")
+    p_index.add_argument("--index-out", required=True, help="Output directory for the index")
+    p_index.add_argument("--model", default="BAAI/bge-m3", help="SentenceTransformer model name")
+    p_index.set_defaults(func=_cmd_index)
+
+    p_query = sub.add_parser("query", help="Query the index with a company name")
+    p_query.add_argument("--index", required=True, help="Path to saved index directory")
+    p_query.add_argument("--query", required=True, help="Query company name")
+    p_query.add_argument("--top-k", type=int, default=10, help="Number of results to return")
+    p_query.add_argument("--model", default="BAAI/bge-m3", help="SentenceTransformer model name (only used to re-init model)")
+    p_query.add_argument("--weights", default="", help="Optional path to fusion_weights.joblib")
+    p_query.add_argument("--verbose", action="store_true", help="Print per-feature contributions")
+    p_query.set_defaults(func=_cmd_query)
+
+    p_train = sub.add_parser("train", help="Train fusion weights from labeled pairs CSV")
+    p_train.add_argument("--pairs", required=True, help="CSV with columns: name_a,name_b,label")
+    p_train.add_argument("--name-a-col", default="name_a")
+    p_train.add_argument("--name-b-col", default="name_b")
+    p_train.add_argument("--label-col", default="label")
+    p_train.add_argument("--model-out", required=True, help="Path to save fusion weights (joblib)")
+    p_train.add_argument("--model", default="BAAI/bge-m3", help="SentenceTransformer model name")
+    p_train.set_defaults(func=_cmd_train)
+
+    p_pair = sub.add_parser("pair", help="Score a single pair without index")
+    p_pair.add_argument("--name-a", required=True)
+    p_pair.add_argument("--name-b", required=True)
+    p_pair.add_argument("--model", default="BAAI/bge-m3", help="SentenceTransformer model name")
+    p_pair.add_argument("--weights", default="", help="Optional path to fusion_weights.joblib")
+    p_pair.set_defaults(func=_cmd_pair)
+
+    if len(sys.argv) <= 1:
+        parser.print_help()
+        sys.exit(0)
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
